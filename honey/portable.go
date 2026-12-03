@@ -72,6 +72,7 @@ const restoreTxnChunk = 512
 // the core — only the pinned view and the section list — so it is shared by
 // every core.
 type Snapshot struct {
+	store    *store.BadgerStore
 	txn      *store.Txn
 	coreName string
 	sections []Section
@@ -82,13 +83,23 @@ type Snapshot struct {
 // updates; Release discards it.
 func NewSnapshot(badgerStore *store.BadgerStore, coreName string, sections []Section) *Snapshot {
 	return &Snapshot{
+		store:    badgerStore,
 		txn:      badgerStore.View(),
 		coreName: coreName,
 		sections: sections,
 	}
 }
 
+// Write makes everything committed to the store durable, then streams the
+// snapshot. Raft discards the log entries a snapshot covers once it is written,
+// so after a power loss it cannot replay them into a core whose store came back
+// without them: the store must be on disk by the time Write returns (see
+// monstera.ApplicationCore.Snapshot). A failure to sync fails the snapshot, and
+// Raft takes another one later.
 func (s *Snapshot) Write(w io.Writer) error {
+	if err := s.store.Sync(); err != nil {
+		return fmt.Errorf("syncing the store before the snapshot of %s: %w", s.coreName, err)
+	}
 	return WriteSnapshot(w, s.txn, s.coreName, s.sections)
 }
 
@@ -206,5 +217,10 @@ func RestoreSnapshot(badgerStore *store.BadgerStore, sections []Section, bounds 
 	}
 	txn = badgerStore.Update() // leaves a clean txn for the deferred Discard
 
+	// Raft treats the snapshot as installed once Restore returns, and will not
+	// replay the entries it covers: the restored state must be on disk by then.
+	if err := badgerStore.Sync(); err != nil {
+		return err
+	}
 	return badgerStore.Flatten()
 }
